@@ -111,7 +111,10 @@ Zig FFI modules are gone; per-stage latency timing is off unless asked for.
   `dtolnay/rust-toolchain@stable`, which overrides `rust-toolchain.toml`, so
   the gate moved whenever clippy added a lint and a contributor's green local
   run meant nothing. It now runs on the pinned 1.90.0, with a separate
-  advisory job on current stable that reports new lints without blocking.
+  advisory job on current stable that reports new lints without blocking. That
+  advisory job earned its place on its first run, flagging a `map_or` that was
+  really an `unwrap_or` in `realtime` — without turning it into a failed
+  build.
 - **`rust-version` claimed 1.80** while the code used `Waker::noop()`, which
   needs 1.85, and nothing ever built on 1.80 to notice. It now states 1.90,
   the version actually compiled and gated.

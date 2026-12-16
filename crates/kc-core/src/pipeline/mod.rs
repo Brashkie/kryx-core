@@ -179,7 +179,13 @@ impl StageOutput {
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        // Spelled out rather than `self.len() == 0`: a stage is free to hand
+        // back `Many(vec![])`, so emptiness is not just the `None` variant.
+        match self {
+            Self::One(_) => false,
+            Self::Many(v) => v.is_empty(),
+            Self::None => true,
+        }
     }
 
     #[must_use]

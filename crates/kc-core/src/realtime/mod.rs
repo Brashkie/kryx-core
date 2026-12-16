@@ -104,7 +104,7 @@ impl JitterBuffer {
                 p.pts()
             } else {
                 // No pts → order by arrival after everything seen so far.
-                self.last_released_pts.map_or(i64::MIN, |l| l) + 1
+                self.last_released_pts.unwrap_or(i64::MIN) + 1
             }
         };
         if let Some(last) = self.last_released_pts {
