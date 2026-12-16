@@ -1,10 +1,26 @@
 //! Unified I/O abstractions — source and sink traits.
+//!
+//! These stay asynchronous while the processing stages are not, and the reason
+//! is the work: reading from a socket or a file is waiting, and a thread parked
+//! on a `read` is a thread doing nothing. Processing a frame is arithmetic,
+//! which never waits on anything.
+//!
+//! The futures are boxed by hand rather than by a macro. `async fn` in a trait
+//! does not make the trait usable behind `dyn`, and a source has to be, so the
+//! desugared form is written out: it is exactly what the macro produced, minus
+//! the proc-macro dependency. Nothing here needs an async runtime — these are
+//! plain `std::future::Future`s, and the caller brings whatever drives them.
+
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 
 use crate::buffer::MediaBuffer;
 use crate::error::Result;
 use crate::types::StreamInfo;
-use async_trait::async_trait;
-use std::fmt;
+
+/// A boxed future, the shape every async trait method here returns.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeekMode {
@@ -13,13 +29,12 @@ pub enum SeekMode {
     Exact,
 }
 
-#[async_trait]
 pub trait MediaSource: Send + Sync + fmt::Debug {
     fn name(&self) -> &str;
-    async fn open(&mut self) -> Result<()>;
-    async fn close(&mut self) -> Result<()>;
-    async fn read(&mut self) -> Result<Option<MediaBuffer>>;
-    async fn seek(&mut self, position: i64, mode: SeekMode) -> Result<()>;
+    fn open(&mut self) -> BoxFuture<'_, Result<()>>;
+    fn close(&mut self) -> BoxFuture<'_, Result<()>>;
+    fn read(&mut self) -> BoxFuture<'_, Result<Option<MediaBuffer>>>;
+    fn seek(&mut self, position: i64, mode: SeekMode) -> BoxFuture<'_, Result<()>>;
     fn streams(&self) -> &[StreamInfo];
     fn is_seekable(&self) -> bool {
         false
@@ -29,13 +44,12 @@ pub trait MediaSource: Send + Sync + fmt::Debug {
     }
 }
 
-#[async_trait]
 pub trait MediaSink: Send + Sync + fmt::Debug {
     fn name(&self) -> &str;
-    async fn open(&mut self) -> Result<()>;
-    async fn close(&mut self) -> Result<()>;
-    async fn write(&mut self, buf: MediaBuffer) -> Result<()>;
-    async fn flush(&mut self) -> Result<()>;
+    fn open(&mut self) -> BoxFuture<'_, Result<()>>;
+    fn close(&mut self) -> BoxFuture<'_, Result<()>>;
+    fn write(&mut self, buf: MediaBuffer) -> BoxFuture<'_, Result<()>>;
+    fn flush(&mut self) -> BoxFuture<'_, Result<()>>;
 }
 
 // ─── In-memory implementations (testing / pipelines) ─────────────────────────
@@ -55,28 +69,31 @@ impl MemorySource {
             streams: vec![],
         }
     }
+
+    #[must_use]
     pub fn remaining(&self) -> usize {
         self.buffers.len()
     }
 }
 
-#[async_trait]
 impl MediaSource for MemorySource {
     fn name(&self) -> &str {
         &self.name
     }
-    async fn open(&mut self) -> Result<()> {
-        Ok(())
+    fn open(&mut self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
     }
-    async fn close(&mut self) -> Result<()> {
-        self.buffers.clear();
-        Ok(())
+    fn close(&mut self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async {
+            self.buffers.clear();
+            Ok(())
+        })
     }
-    async fn read(&mut self) -> Result<Option<MediaBuffer>> {
-        Ok(self.buffers.pop_front())
+    fn read(&mut self) -> BoxFuture<'_, Result<Option<MediaBuffer>>> {
+        Box::pin(async { Ok(self.buffers.pop_front()) })
     }
-    async fn seek(&mut self, _: i64, _: SeekMode) -> Result<()> {
-        Ok(())
+    fn seek(&mut self, _: i64, _: SeekMode) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
     }
     fn streams(&self) -> &[StreamInfo] {
         &self.streams
@@ -89,33 +106,110 @@ pub struct MemorySink {
 }
 
 impl MemorySink {
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
+
+    #[must_use]
     pub fn buffers(&self) -> &[MediaBuffer] {
         &self.buffers
     }
+
     pub fn take(&mut self) -> Vec<MediaBuffer> {
         std::mem::take(&mut self.buffers)
     }
 }
 
-#[async_trait]
 impl MediaSink for MemorySink {
     fn name(&self) -> &str {
         "memory-sink"
     }
-    async fn open(&mut self) -> Result<()> {
-        Ok(())
+    fn open(&mut self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
     }
-    async fn close(&mut self) -> Result<()> {
-        Ok(())
+    fn close(&mut self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
     }
-    async fn write(&mut self, buf: MediaBuffer) -> Result<()> {
-        self.buffers.push(buf);
-        Ok(())
+    fn write(&mut self, buf: MediaBuffer) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            self.buffers.push(buf);
+            Ok(())
+        })
     }
-    async fn flush(&mut self) -> Result<()> {
-        Ok(())
+    fn flush(&mut self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::MediaType;
+
+    /// Drive a future to completion on this thread, with no runtime.
+    ///
+    /// Everything in this module resolves on the first poll, so a waker that
+    /// does nothing is enough to prove the futures are plain `std` futures and
+    /// need nobody's executor.
+    fn block_on<F: Future>(fut: F) -> F::Output {
+        use std::task::{Context, Poll, Waker};
+        let mut fut = Box::pin(fut);
+        let mut cx = Context::from_waker(Waker::noop());
+        loop {
+            if let Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
+                return v;
+            }
+        }
+    }
+
+    fn frame(n: usize) -> MediaBuffer {
+        MediaBuffer::builder(MediaType::Video)
+            .data(vec![0u8; n])
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn memory_source_reads_in_order_then_ends() {
+        let mut src = MemorySource::new("test", vec![frame(1), frame(2), frame(3)]);
+        assert_eq!(src.remaining(), 3);
+        block_on(src.open()).unwrap();
+        assert_eq!(block_on(src.read()).unwrap().unwrap().len(), 1);
+        assert_eq!(block_on(src.read()).unwrap().unwrap().len(), 2);
+        assert_eq!(block_on(src.read()).unwrap().unwrap().len(), 3);
+        assert!(block_on(src.read()).unwrap().is_none());
+    }
+
+    #[test]
+    fn closing_a_source_discards_what_is_left() {
+        let mut src = MemorySource::new("test", vec![frame(1), frame(2)]);
+        block_on(src.close()).unwrap();
+        assert_eq!(src.remaining(), 0);
+        assert!(block_on(src.read()).unwrap().is_none());
+    }
+
+    #[test]
+    fn memory_sink_collects_what_it_is_given() {
+        let mut sink = MemorySink::new();
+        block_on(sink.write(frame(4))).unwrap();
+        block_on(sink.write(frame(8))).unwrap();
+        block_on(sink.flush()).unwrap();
+        assert_eq!(sink.buffers().len(), 2);
+        let taken = sink.take();
+        assert_eq!(taken.len(), 2);
+        assert!(sink.buffers().is_empty());
+    }
+
+    #[test]
+    fn the_traits_are_usable_behind_dyn() {
+        // The reason the futures are boxed at all: a source has to be storable
+        // as a trait object.
+        let mut sources: Vec<Box<dyn MediaSource>> =
+            vec![Box::new(MemorySource::new("a", vec![frame(1)]))];
+        let s = &mut sources[0];
+        assert_eq!(s.name(), "a");
+        assert!(!s.is_seekable());
+        assert!(block_on(s.read()).unwrap().is_some());
     }
 }

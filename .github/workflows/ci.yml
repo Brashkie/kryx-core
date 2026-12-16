@@ -47,8 +47,17 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
+      - name: Formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --exclude kc-node --all-targets -- -D warnings
+
       - name: Run tests (excluding NAPI bindings)
         run: cargo test --workspace --exclude kc-node --verbose
+
+      - name: Benchmarks compile
+        run: cargo check --workspace --exclude kc-node --benches
 
   # ═══════════════════════════════════════════════════════════════════════════
   # TypeScript / Node tests
@@ -85,6 +94,9 @@ jobs:
 
       - name: Vitest
         run: npm run test:vitest
+
+      - name: Boundary benchmark (smoke)
+        run: node bench/boundary.cjs --smoke
 
   # ═══════════════════════════════════════════════════════════════════════════
   # Build native binaries for all 7 platforms

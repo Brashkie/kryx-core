@@ -1,7 +1,7 @@
 {
   "name": "@kryxjs/core",
-  "version": "1.0.0",
-  "description": "Core engine for the Kryx multimedia ecosystem — buffers, pipelines, and runtime (ESM + CJS + TypeScript)",
+  "version": "2.0.0",
+  "description": "Core engine for the Kryx multimedia ecosystem \u2014 buffers, pipelines, and runtime (ESM + CJS + TypeScript)",
   "type": "commonjs",
   "main": "./dist/index.cjs",
   "module": "./dist/index.mjs",
@@ -43,8 +43,10 @@
     "format": "prettier --write \"src/**/*.{ts,js}\" \"__tests__/**/*.ts\"",
     "format:rust": "cargo fmt --all",
     "clippy": "cargo clippy --workspace --all-targets -- -D warnings",
-    "clean": "node -e \"const fs=require('fs');['dist','target','index.js','index.d.ts','npm'].forEach(p=>fs.rmSync(p,{recursive:true,force:true}));fs.readdirSync('.').filter(f=>f.endsWith('.node')).forEach(f=>fs.rmSync(f,{force:true}));console.log('✓ Cleaned')\"",
-    "version": "node scripts/sync-versions.js && napi version"
+    "clean": "node -e \"const fs=require('fs');['dist','target','index.js','index.d.ts','npm'].forEach(p=>fs.rmSync(p,{recursive:true,force:true}));fs.readdirSync('.').filter(f=>f.endsWith('.node')).forEach(f=>fs.rmSync(f,{force:true}));console.log('\u2713 Cleaned')\"",
+    "version": "node scripts/sync-versions.js && napi version",
+    "bench:boundary": "node bench/boundary.cjs",
+    "bench:rust": "cargo bench -p kc-core"
   },
   "files": [
     "dist/",
@@ -98,13 +100,13 @@
     }
   },
   "optionalDependencies": {
-    "@kryxjs/core-win32-x64-msvc": "1.0.0",
-    "@kryxjs/core-win32-arm64-msvc": "1.0.0",
-    "@kryxjs/core-darwin-x64": "1.0.0",
-    "@kryxjs/core-darwin-arm64": "1.0.0",
-    "@kryxjs/core-linux-x64-gnu": "1.0.0",
-    "@kryxjs/core-linux-x64-musl": "1.0.0",
-    "@kryxjs/core-linux-arm64-gnu": "1.0.0"
+    "@kryxjs/core-win32-x64-msvc": "2.0.0",
+    "@kryxjs/core-win32-arm64-msvc": "2.0.0",
+    "@kryxjs/core-darwin-x64": "2.0.0",
+    "@kryxjs/core-darwin-arm64": "2.0.0",
+    "@kryxjs/core-linux-x64-gnu": "2.0.0",
+    "@kryxjs/core-linux-x64-musl": "2.0.0",
+    "@kryxjs/core-linux-arm64-gnu": "2.0.0"
   },
   "devDependencies": {
     "@napi-rs/cli": "2.18.4",

@@ -15,9 +15,9 @@
 //! pool doesn't beat the allocator for a given shape, that's a real result —
 //! it tells us which sizes are worth pooling and which aren't.
 
-use bytes::BytesMut;
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use kc_core::buffer::BufferPool;
+use kc_core::buffer::BytesMut;
 
 /// A fixed block of bytes to write into each buffer, so the allocation is
 /// actually touched (an untouched allocation can be optimized away and wouldn't

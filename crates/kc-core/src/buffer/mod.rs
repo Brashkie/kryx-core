@@ -5,21 +5,17 @@ use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use bytes::{Bytes, BytesMut};
-
 use crate::error::{BufferError, Result};
 use crate::types::{CodecId, MediaType, PixelFormat, SampleFormat, Timebase, Timestamp};
+
+mod bytes;
+pub use bytes::{Bytes, BytesMut};
 
 mod pool;
 pub use pool::{BufferPool, PoolStats};
 
 mod worker_pool;
 pub use worker_pool::WorkerPool;
-
-mod gpu;
-#[cfg(feature = "gpu-wgpu")]
-pub use gpu::WgpuBackend;
-pub use gpu::{best_backend, CpuFallbackBackend, GpuBackend, GpuBuffer, GpuError, GpuResult};
 
 pub const MAX_BUFFER_SIZE: usize = 256 * 1024 * 1024; // 256 MiB
 
@@ -121,15 +117,147 @@ impl fmt::Debug for PoolGuard {
 
 // ─── FrameFlags ──────────────────────────────────────────────────────────────
 
-bitflags::bitflags! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-    pub struct FrameFlags: u32 {
-        const KEYFRAME       = 0b0000_0001;
-        const CORRUPT        = 0b0000_0010;
-        const DISCARD        = 0b0000_0100;
-        const END_OF_STREAM  = 0b0000_1000;
-        const DECODED        = 0b0001_0000;
-        const ENCODED        = 0b0010_0000;
+/// Per-frame boolean properties, packed into one word.
+///
+/// Six flags over a `u32`. A macro to generate this would be a build-time
+/// dependency for a handful of `const`s and three operators, so it is written
+/// out instead — the bit layout is part of the format and belongs where it can
+/// be read.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct FrameFlags(u32);
+
+impl FrameFlags {
+    pub const KEYFRAME: Self = Self(0b0000_0001);
+    pub const CORRUPT: Self = Self(0b0000_0010);
+    pub const DISCARD: Self = Self(0b0000_0100);
+    pub const END_OF_STREAM: Self = Self(0b0000_1000);
+    pub const DECODED: Self = Self(0b0001_0000);
+    pub const ENCODED: Self = Self(0b0010_0000);
+
+    /// Every flag this version defines. Bits outside it are not valid.
+    pub const ALL: Self = Self(0b0011_1111);
+
+    const NAMES: [(Self, &'static str); 6] = [
+        (Self::KEYFRAME, "KEYFRAME"),
+        (Self::CORRUPT, "CORRUPT"),
+        (Self::DISCARD, "DISCARD"),
+        (Self::END_OF_STREAM, "END_OF_STREAM"),
+        (Self::DECODED, "DECODED"),
+        (Self::ENCODED, "ENCODED"),
+    ];
+
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    #[must_use]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Build from a raw word, rejecting bits this version does not define — an
+    /// unknown bit means the value came from somewhere that disagrees about the
+    /// format, and silently keeping it would let the disagreement spread.
+    #[must_use]
+    pub const fn from_bits(bits: u32) -> Option<Self> {
+        if bits & !Self::ALL.0 == 0 {
+            Some(Self(bits))
+        } else {
+            None
+        }
+    }
+
+    /// Build from a raw word, dropping bits this version does not define.
+    #[must_use]
+    pub const fn from_bits_truncate(bits: u32) -> Self {
+        Self(bits & Self::ALL.0)
+    }
+
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// True when every flag in `other` is set here.
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// True when any flag is set in both.
+    #[must_use]
+    pub const fn intersects(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+
+    pub fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    pub fn remove(&mut self, other: Self) {
+        self.0 &= !other.0;
+    }
+
+    pub fn set(&mut self, other: Self, on: bool) {
+        if on {
+            self.insert(other);
+        } else {
+            self.remove(other);
+        }
+    }
+}
+
+impl std::ops::BitOr for FrameFlags {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl std::ops::BitOrAssign for FrameFlags {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl std::ops::BitAnd for FrameFlags {
+    type Output = Self;
+    fn bitand(self, rhs: Self) -> Self {
+        Self(self.0 & rhs.0)
+    }
+}
+
+impl std::ops::BitAndAssign for FrameFlags {
+    fn bitand_assign(&mut self, rhs: Self) {
+        self.0 &= rhs.0;
+    }
+}
+
+impl std::ops::Not for FrameFlags {
+    type Output = Self;
+    fn not(self) -> Self {
+        Self(!self.0 & Self::ALL.0)
+    }
+}
+
+impl fmt::Debug for FrameFlags {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_empty() {
+            return f.write_str("FrameFlags(empty)");
+        }
+        f.write_str("FrameFlags(")?;
+        let mut first = true;
+        for (flag, name) in Self::NAMES {
+            if self.contains(flag) {
+                if !first {
+                    f.write_str(" | ")?;
+                }
+                f.write_str(name)?;
+                first = false;
+            }
+        }
+        f.write_str(")")
     }
 }
 
@@ -203,6 +331,29 @@ impl MediaBuffer {
 
     // ── Accessors ──────────────────────────────────────────────────────────
     #[inline]
+    /// A refcounted handle to the payload, sharing the allocation.
+    ///
+    /// Cloning this keeps the bytes alive without copying them, which is what
+    /// lets a binding hand the payload to another runtime and release it when
+    /// that runtime is done with it.
+    #[must_use]
+    pub fn bytes(&self) -> Bytes {
+        self.data.clone()
+    }
+
+    /// Take this frame's allocation back for reuse, if no other handle shares
+    /// it. Returns `None` when somebody else still holds the payload.
+    #[must_use]
+    pub fn try_reclaim(self) -> Option<Vec<u8>> {
+        self.data.try_into_vec().ok()
+    }
+
+    /// How many handles share this frame's payload, this one included.
+    #[must_use]
+    pub fn ref_count(&self) -> usize {
+        self.data.ref_count()
+    }
+
     pub fn data(&self) -> &[u8] {
         &self.data
     }

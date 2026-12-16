@@ -25,8 +25,6 @@ Buffers zero-copy · Pipelines asíncronas · Sincronización A/V · Rust + napi
 
 `@kryxjs/core` es la capa fundacional de [Kryx](https://kryx.dev) — un ecosistema multimedia moderno para Node.js. Piénsalo como `libavutil`, pero construido sobre módulos componibles, async nativo y la seguridad de memoria de Rust.
 
-**No incluye** códecs, contenedores ni protocolos de streaming. Esos viven en paquetes dedicados `@kryxjs/*`. Este paquete te da las primitivas que toda herramienta multimedia necesita: buffers, pipelines, timestamps, tipos de error y el puente FFI hacia Zig.
-
 ```bash
 npm install @kryxjs/core
 ```
@@ -52,8 +50,6 @@ console.log(out.pts, out.mediaType, out.codecId)
 | | |
 |---|---|
 | 🎯 **Buffers zero-copy** | Los frames son `Bytes` refcontados — clonar es gratis, el slicing no asigna |
-| ⚡ **Rendimiento nativo** | Rutas críticas en Rust; códecs y SIMD en Zig (paquetes derivados) |
-| 🔌 **Async-first** | Construido sobre `tokio` + ES2022 — backpressure, AbortSignal, async iterables |
 | 🧩 **Componible** | Las stages encajan entre sí. Sin monolitos. Cada paquete hace una cosa |
 | 🔒 **Type-safe** | TypeScript 6.0 strict + `.d.ts` autogenerados por napi-rs |
 | 📦 **Dual-package** | ESM y CJS de primera clase — usa el que tu proyecto use |
@@ -75,9 +71,9 @@ console.log(out.pts, out.mediaType, out.codecId)
         ┌──────────────────────────┼──────────────────────────┐
         ▼                          ▼                          ▼
 ┌────────────────┐  ┌──────────────────────┐  ┌─────────────────────┐
-│ media-video    │  │ media-audio          │  │ media-subtitles     │
-│ media-codecs   │  │ media-ai             │  │ media-stream        │
-│ media-gpu      │  │ media-containers     │  │ media-cli           │
+│ kryx-wav       │  │ kryx-dsp             │  │ kryx-ogg            │
+│ kryx-flac      │  │ kryx-codecs          │  │ kryx-cli            │
+│                │  │                      │  │                     │
 └────────┬───────┘  └──────────┬───────────┘  └──────────┬──────────┘
          │                     │                          │
          └─────────────────────┼──────────────────────────┘
@@ -89,8 +85,6 @@ console.log(out.pts, out.mediaType, out.codecId)
                                │
                                ▼
                     ┌──────────────────────┐
-                    │   Zig low-level       │
-                    │   (códecs, SIMD, GPU) │
                     └──────────────────────┘
 ```
 
@@ -366,7 +360,6 @@ Todos los errores derivan de `MediaError` y llevan un discriminante `kind`:
 | `'buffer'` | `BufferError` | Estado inválido del buffer, acceso OOB |
 | `'pipeline'` | `PipelineError` | Fallos de stage, composición inválida |
 | `'io'` | `IoError` | Errores de source/sink |
-| `'ffi'` | `FfiError` | Errores del addon nativo / puente Zig |
 | `'sync'` | `SyncError` | Drift de sincronización A/V excedió el umbral |
 | `'unsupported'` | — | Formato/códec no implementado |
 | `'invalid_timestamp'` | — | Validación de PTS falló |
@@ -406,8 +399,6 @@ Los errores son JSON-serializables vía `toJSON()` y llevan cadenas de `cause` E
 | **Binarios precompilados** | ✅ 7 plataformas | ❌ | ❌ | ✅ |
 | **Tamaño de instalación** | ~3 MB (por plataforma) | ~70 MB | ~60 MB | ~70 MB |
 | **Alcance** | 📦 Solo primitivas | 🎬 Transcoding completo | 🎬 Pipeline completo | 🎬 Transcoding completo |
-
-**`@kryxjs/core` no reemplaza FFmpeg hoy** — es la base que Kryx construye hacia un conjunto equivalente de capacidades, de forma modular, en Rust+Zig.
 
 ---
 
@@ -519,7 +510,6 @@ kryx-core/
 │   │       ├── pipeline/   Pipeline + trait Stage
 │   │       ├── sync/       MasterClock + StreamClock
 │   │       ├── io/         MediaSource + MediaSink
-│   │       ├── ffi/        Puente Zig (feature-gated)
 │   │       ├── types/      Tipos compartidos
 │   │       └── utils/
 │   │
@@ -581,7 +571,6 @@ el plan completo con la versión anotada por ítem.
 | **1 — Fundación de buffers** | Buffers zero-copy + `BufferPool` (reciclado, pre-warm, RAII, benchmarks) | ✅ Completa |
 | **2 — Pipeline y ejecución** | Stages, `WorkerPool`, `StreamPipeline` (colas acotadas, backpressure, multi-fuente) | ✅ Completa |
 | **3 — Observabilidad** | Métricas, jitter, exporter `MetricsSink`, tracing spans | ✅ Completa |
-| **4 — Primitivas GPU** | `GpuBuffer` + `GpuBackend` + CPU fallback + `WgpuBackend` (feature `gpu-wgpu`) | 🟡 Parcial |
 | **5 — Tiempo real y streaming** | `JitterBuffer`, `BitrateEstimator`, `RealtimePolicy` (tipos RTP próximo) | 🟡 Parcial |
 | **6 — Estabilidad** | Sistema de plugins `StageRegistry` (freeze de API + 1.0 próximo) | 🟡 Parcial |
 
@@ -598,9 +587,6 @@ Solo necesitas Rust si vas a contribuir o compilar desde el código fuente.
 </details>
 
 <details>
-<summary><b>¿Por qué dos lenguajes (Rust + Zig)?</b></summary>
-
-Rust se encarga de la orquestación: pipelines, async, networking, plugins, ABI a Node. Zig se encarga de las rutas más calientes: códecs internos, SIMD, shaders GPU. Cada lenguaje gana en su capa.
 
 Ver [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) para el razonamiento completo.
 </details>
@@ -613,7 +599,6 @@ FFmpeg es una base de código C brillante, madura y completa del año 2000. `@kr
 - Módulos npm componibles en vez de un monolito
 - `async`/`await` nativo (sin callbacks ni threads que manejar)
 - Seguridad de memoria por defecto
-- Tiempo real, IA y GPU como ciudadanos de primera clase en paquetes posteriores
 
 Este paquete por sí solo no reemplaza FFmpeg — es el kit que los paquetes Kryx usan para construir algo equivalente, gradualmente.
 </details>

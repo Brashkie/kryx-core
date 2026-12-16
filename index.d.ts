@@ -13,14 +13,30 @@ export declare class JsTimestamp {
   get pts(): number
   get isValid(): boolean
 }
-/** A zero-copy media frame buffer. */
+/** A refcounted media frame. */
 export declare class JsMediaBuffer {
-  /** Create a video buffer. */
+  /** Create a video frame. */
   static video(data: Buffer, pts: number): JsMediaBuffer
-  /** Create an audio buffer. */
+  /**
+   * Create a video frame that carries its dimensions and pixel format.
+   *
+   * A frame built without them reports an unknown format to every stage it
+   * passes through, which leaves a stage no way to configure itself.
+   */
+  static videoWithFormat(data: Buffer, pts: number, width: number, height: number): JsMediaBuffer
+  /** Create an audio frame. */
   static audio(data: Buffer, pts: number): JsMediaBuffer
+  /**
+   * Create an audio frame that carries its sample rate and channel count.
+   *
+   * Use this one for anything that will be filtered: a stage that does not
+   * know the sample rate cannot turn a time in milliseconds into a number
+   * of samples, and has to guess.
+   */
+  static audioWithFormat(data: Buffer, pts: number, sampleRate: number, channels: number): JsMediaBuffer
   /** Create an end-of-stream sentinel. */
   static eosVideo(): JsMediaBuffer
+  static eosAudio(): JsMediaBuffer
   get pts(): number
   get len(): number
   get isEmpty(): boolean
@@ -28,6 +44,62 @@ export declare class JsMediaBuffer {
   get isEos(): boolean
   get mediaType(): string
   get codecId(): string
-  /** Raw data as a Buffer. */
+  /** Samples per second, for an audio frame that carries its format. */
+  get sampleRate(): number | null
+  get channels(): number | null
+  get width(): number | null
+  get height(): number | null
+  /**
+   * The payload, as a view over the frame's own memory. Nothing is copied.
+   *
+   * The returned Buffer borrows the frame's allocation and holds a
+   * refcounted handle to it, so the bytes stay valid for as long as the
+   * Buffer does, even if every `JsMediaBuffer` referring to them is
+   * collected first.
+   *
+   * Treat it as read-only. It is a window onto a frame that other holders
+   * may also be reading, and some runtimes (Electron, notably) do not
+   * support external buffers and may silently discard writes. Use
+   * [`JsMediaBuffer::to_owned_buffer`] when you need bytes you can modify.
+   */
   data(): Buffer
+  /**
+   * The payload, copied into a buffer JavaScript owns.
+   *
+   * One copy and one allocation. Use it when the bytes must be independent
+   * of the frame, or on a runtime without external buffer support.
+   */
+  toOwnedBuffer(): Buffer
+  /**
+   * Copy the payload into a buffer the caller already has.
+   *
+   * One copy and no allocation at all, so a loop over frames can reuse one
+   * destination instead of producing garbage per frame. Returns how many
+   * bytes were written.
+   */
+  copyInto(dest: Buffer): number
+  /** A frame over part of this one's payload. Nothing is copied. */
+  slice(start: number, end: number): JsMediaBuffer
+  /** Another handle to the same frame. Nothing is copied. */
+  cloneHandle(): JsMediaBuffer
+  /** How many handles share this frame's payload, this one included. */
+  get refCount(): number
+  /**
+   * Release the payload now, instead of waiting for the collector.
+   *
+   * A frame's memory is normally freed when V8 collects its wrapper, and
+   * the wrapper reports its weight so the collector knows to bother. That
+   * works whenever the program gives V8 a chance to run — but a decode loop
+   * that never yields does not, and then nothing is ever collected: 2000
+   * frames of 4 MB in a tight loop grew to 6 GB and were killed, while the
+   * same loop yielding every 50 frames held flat at 316 MB.
+   *
+   * So a loop that does not yield should dispose each frame when it is done
+   * with it. Afterwards the frame reads as empty, and disposing twice is
+   * harmless. Views handed out by [`JsMediaBuffer::data`] keep the bytes
+   * they borrowed alive, so this never invalidates one.
+   */
+  dispose(): void
+  /** Whether this frame has been disposed and now holds nothing. */
+  get isDisposed(): boolean
 }

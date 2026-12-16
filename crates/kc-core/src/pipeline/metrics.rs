@@ -33,6 +33,9 @@ pub struct StageMetrics {
     bytes_out: AtomicU64,
     /// Cumulative processing time across all frames, in nanoseconds.
     latency_ns_total: AtomicU64,
+    /// How many frames were actually timed. Zero when latency measurement is
+    /// off, which is what distinguishes "never measured" from "took no time".
+    latency_samples: AtomicU64,
     /// Smallest per-frame latency seen (ns). Starts at `u64::MAX` (unset).
     latency_ns_min: AtomicU64,
     /// Largest per-frame latency seen (ns).
@@ -48,6 +51,7 @@ impl Default for StageMetrics {
             bytes_in: AtomicU64::new(0),
             bytes_out: AtomicU64::new(0),
             latency_ns_total: AtomicU64::new(0),
+            latency_samples: AtomicU64::new(0),
             // Min starts at MAX so the first `fetch_min` records the real value.
             latency_ns_min: AtomicU64::new(u64::MAX),
             latency_ns_max: AtomicU64::new(0),
@@ -69,23 +73,31 @@ impl StageMetrics {
     }
 
     /// Record `count` frames leaving the stage, carrying `bytes` in total, after
-    /// `latency_ns` of processing. When `count` is 0 the frame was dropped.
+    /// `latency_ns` of processing, when the pipeline is timing stages. When
+    /// `count` is 0 the frame was dropped.
+    ///
+    /// `latency_ns` is `None` whenever latency measurement is off, and then the
+    /// three latency counters are left untouched — reading the clock twice per
+    /// stage costs 48 ns, which is more than everything else this function and
+    /// a pass-through stage do together.
     #[inline]
-    pub(crate) fn record_out(&self, count: u64, bytes: u64, latency_ns: u64) {
+    pub(crate) fn record_out(&self, count: u64, bytes: u64, latency_ns: Option<u64>) {
         if count == 0 {
             self.frames_dropped.fetch_add(1, Ordering::Relaxed);
         } else {
             self.frames_out.fetch_add(count, Ordering::Relaxed);
             self.bytes_out.fetch_add(bytes, Ordering::Relaxed);
         }
-        self.latency_ns_total
-            .fetch_add(latency_ns, Ordering::Relaxed);
         // Track the latency spread for jitter. Only meaningful latencies (a
-        // processed frame) are recorded; a pure drop passes latency_ns = 0 which
-        // we skip so it doesn't collapse the min to zero.
-        if latency_ns > 0 {
-            self.latency_ns_min.fetch_min(latency_ns, Ordering::Relaxed);
-            self.latency_ns_max.fetch_max(latency_ns, Ordering::Relaxed);
+        // processed frame) are recorded; a pure drop passes 0, which we skip so
+        // it doesn't collapse the min to zero.
+        if let Some(ns) = latency_ns {
+            self.latency_ns_total.fetch_add(ns, Ordering::Relaxed);
+            self.latency_samples.fetch_add(1, Ordering::Relaxed);
+            if ns > 0 {
+                self.latency_ns_min.fetch_min(ns, Ordering::Relaxed);
+                self.latency_ns_max.fetch_max(ns, Ordering::Relaxed);
+            }
         }
     }
 
@@ -99,6 +111,7 @@ impl StageMetrics {
             bytes_in: self.bytes_in.load(Ordering::Relaxed),
             bytes_out: self.bytes_out.load(Ordering::Relaxed),
             latency_ns_total: self.latency_ns_total.load(Ordering::Relaxed),
+            latency_samples: self.latency_samples.load(Ordering::Relaxed),
             // Normalize the "unset" sentinel to 0 for consumers.
             latency_ns_min: if min_raw == u64::MAX { 0 } else { min_raw },
             latency_ns_max: self.latency_ns_max.load(Ordering::Relaxed),
@@ -113,6 +126,7 @@ impl StageMetrics {
         self.bytes_in.store(0, Ordering::Relaxed);
         self.bytes_out.store(0, Ordering::Relaxed);
         self.latency_ns_total.store(0, Ordering::Relaxed);
+        self.latency_samples.store(0, Ordering::Relaxed);
         self.latency_ns_min.store(u64::MAX, Ordering::Relaxed);
         self.latency_ns_max.store(0, Ordering::Relaxed);
     }
@@ -149,6 +163,9 @@ pub struct StageMetricsSnapshot {
     pub bytes_in: u64,
     pub bytes_out: u64,
     pub latency_ns_total: u64,
+    /// Frames that were actually timed. 0 means latency measurement was off,
+    /// not that the stage was instantaneous.
+    pub latency_samples: u64,
     /// Smallest per-frame latency seen (ns); 0 if nothing processed.
     pub latency_ns_min: u64,
     /// Largest per-frame latency seen (ns); 0 if nothing processed.
@@ -172,15 +189,22 @@ impl StageMetricsSnapshot {
         self.max_latency_ms() - self.min_latency_ms()
     }
 
-    /// Mean per-frame processing latency in milliseconds, over frames that
-    /// entered the stage. Returns 0.0 when nothing has been processed.
+    /// Mean per-frame processing latency in milliseconds, over the frames that
+    /// were timed. Returns 0.0 when latency measurement was off, which
+    /// [`StageMetricsSnapshot::latency_measured`] distinguishes from a stage
+    /// that really took no measurable time.
     pub fn mean_latency_ms(&self) -> f64 {
-        let n = self.frames_in;
-        if n == 0 {
+        if self.latency_samples == 0 {
             0.0
         } else {
-            (self.latency_ns_total as f64 / n as f64) / 1.0e6
+            (self.latency_ns_total as f64 / self.latency_samples as f64) / 1.0e6
         }
+    }
+
+    /// Whether any frame was timed. False when the pipeline ran without
+    /// latency measurement, in which case the latency fields mean nothing.
+    pub fn latency_measured(&self) -> bool {
+        self.latency_samples > 0
     }
 
     /// Fan-out ratio: output frames per input frame (1.0 = pass-through,
@@ -248,7 +272,7 @@ mod tests {
     fn records_in_and_out() {
         let m = StageMetrics::new();
         m.record_in(1000);
-        m.record_out(1, 900, 2_000_000); // 2 ms
+        m.record_out(1, 900, Some(2_000_000)); // 2 ms
         let s = m.snapshot();
         assert_eq!(s.frames_in, 1);
         assert_eq!(s.frames_out, 1);
@@ -261,7 +285,7 @@ mod tests {
     fn zero_count_is_a_drop() {
         let m = StageMetrics::new();
         m.record_in(500);
-        m.record_out(0, 0, 1_000_000); // dropped
+        m.record_out(0, 0, Some(1_000_000)); // dropped
         let s = m.snapshot();
         assert_eq!(s.frames_dropped, 1);
         assert_eq!(s.frames_out, 0);
@@ -271,7 +295,7 @@ mod tests {
     fn fanout_reflects_split_and_drop() {
         let split = StageMetrics::new();
         split.record_in(100);
-        split.record_out(3, 300, 0); // one in, three out
+        split.record_out(3, 300, Some(0)); // one in, three out
         assert_eq!(split.snapshot().fanout(), 3.0);
     }
 
@@ -280,8 +304,8 @@ mod tests {
         let m = StageMetrics::new();
         m.record_in(1000);
         m.record_in(1000);
-        m.record_out(1, 1000, 1_000_000); // one completed
-                                          // Two in, one out, none dropped → one still in flight.
+        m.record_out(1, 1000, Some(1_000_000)); // one completed
+                                                // Two in, one out, none dropped → one still in flight.
         let load = m.to_load_metrics();
         assert_eq!(load.queue_depth, 1);
         assert_eq!(load.memory_bytes, 1000); // 2000 in - 1000 out
@@ -292,7 +316,7 @@ mod tests {
     fn reset_clears() {
         let m = StageMetrics::new();
         m.record_in(10);
-        m.record_out(1, 10, 100);
+        m.record_out(1, 10, Some(100));
         m.reset();
         assert_eq!(m.snapshot(), StageMetricsSnapshot::default());
     }
@@ -301,11 +325,11 @@ mod tests {
     fn tracks_latency_min_max_and_jitter() {
         let m = StageMetrics::new();
         m.record_in(10);
-        m.record_out(1, 10, 2_000_000); // 2 ms
+        m.record_out(1, 10, Some(2_000_000)); // 2 ms
         m.record_in(10);
-        m.record_out(1, 10, 5_000_000); // 5 ms
+        m.record_out(1, 10, Some(5_000_000)); // 5 ms
         m.record_in(10);
-        m.record_out(1, 10, 1_000_000); // 1 ms
+        m.record_out(1, 10, Some(1_000_000)); // 1 ms
         let s = m.snapshot();
         assert_eq!(s.min_latency_ms(), 1.0);
         assert_eq!(s.max_latency_ms(), 5.0);
@@ -316,9 +340,9 @@ mod tests {
     fn drops_do_not_collapse_min_latency() {
         let m = StageMetrics::new();
         m.record_in(10);
-        m.record_out(1, 10, 3_000_000); // 3 ms processed
+        m.record_out(1, 10, Some(3_000_000)); // 3 ms processed
         m.record_in(10);
-        m.record_out(0, 0, 0); // dropped — latency 0, must not set min to 0
+        m.record_out(0, 0, Some(0)); // dropped — latency 0, must not set min to 0
         let s = m.snapshot();
         assert_eq!(s.min_latency_ms(), 3.0);
     }

@@ -8,15 +8,12 @@ This document explains the design of `@kryxjs/core` — *why* the code is struct
 
 1. **Zero-copy by default.** Multimedia frames are large. Copying them across pipeline stages is wasteful. Every type in this crate is designed so cloning is a refcount bump, not a memcpy.
 
-2. **Async-native.** Modern media workloads are I/O-bound: network sources, file I/O, GPU dispatches. Synchronous code blocks all of these. We build on `tokio` from the ground up.
-
 3. **Composable, not monolithic.** FFmpeg is a giant linked binary. `@kryxjs/core` is a base; everything else (`media-codecs`, `media-stream`, ...) is an independent npm package that depends on it.
 
 4. **Type-safe at every boundary.** Rust catches errors at compile time. napi-rs auto-generates `.d.ts` so the TypeScript layer is also fully typed. No `any`.
 
 5. **Right language for the layer.**
    - **Rust** for orchestration, async, memory safety, ABI with Node.
-   - **Zig** for ultra-low-level: codecs, SIMD, GPU shaders, container parsers.
    - **TypeScript** for the public API surface and developer ergonomics.
 
 ---
@@ -32,7 +29,6 @@ crates/
 │       ├── pipeline/         # Pipeline, Stage trait, built-ins
 │       ├── sync/             # MasterClock, StreamClock
 │       ├── io/               # MediaSource, MediaSink traits
-│       ├── ffi/              # Zig bridge (feature-gated)
 │       ├── types/            # Timestamp, Timebase, CodecId, ...
 │       ├── error/            # MediaError + sub-error types
 │       └── utils/            # Helpers (align, human_size)
@@ -82,8 +78,6 @@ For batch operations, `pipeline.processBatch([f1, f2, ...])` is provided — but
 
 ### Why optional `onStart`/`onStop`?
 
-Some stages need resources (GPU context, codec init, file handles). Forcing every stage to implement lifecycle hooks would be noise; making them optional means stateless stages stay trivial.
-
 ---
 
 ## `MediaBuffer` — zero-copy semantics
@@ -119,8 +113,6 @@ Same applies on the TypeScript side: `JsMediaBuffer` is just a handle to the Rus
 
 ## The FFI bridge
 
-Down the line, hot paths (codec decode/encode, SIMD pixel ops) need to live in Zig. The bridge is in `crates/kc-core/src/ffi/`:
-
 ```rust
 extern "C" {
     pub fn zig_buffer_free(buf: ZigBufferOut);
@@ -129,13 +121,7 @@ extern "C" {
 }
 ```
 
-These symbols are gated behind the `link-zig` feature. **Without** the feature, the same symbols are implemented as Rust stubs so the crate compiles and tests pass without any Zig library present.
-
 ### Why feature-gated?
-
-- Developers can clone, build, and test the entire ecosystem with **only Rust + Node** installed. No Zig toolchain needed.
-- CI is simpler — Zig linkage is opt-in per package.
-- Each downstream package (`media-codecs`, `media-gpu`) enables `link-zig` and provides its own Zig library.
 
 ---
 
@@ -161,8 +147,6 @@ ES2022 added `Error.cause`. We use it to preserve the original error when wrappi
 ---
 
 ## Async runtime
-
-The Rust core uses `tokio` for async, but exposes types that don't *require* tokio (the `Stage` trait uses `async_trait`, which is runtime-agnostic).
 
 The TypeScript layer is pure async/await — no runtime dependency at all. The JS `Pipeline` is a different implementation from the Rust `Pipeline`; they don't share code, but they share the same conceptual model.
 
@@ -205,9 +189,6 @@ Custom: `Timebase.of(num, den)`.
 
 `@kryxjs/core` deliberately does NOT include:
 
-- Codec implementations → `@kryxjs/codecs` (Zig)
-- Container parsing → `@kryxjs/containers` (Zig)
-- GPU shaders → `@kryxjs/gpu`
 - Streaming protocols → `@kryxjs/stream`
 - AI models → `@kryxjs/ai`
 - CLI tools → `@kryxjs/cli`

@@ -27,9 +27,9 @@
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use bytes::BytesMut;
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
 use kc_core::buffer::BufferPool;
+use kc_core::buffer::BytesMut;
 
 const WORKERS: usize = 4;
 const FRAMES: usize = 256;

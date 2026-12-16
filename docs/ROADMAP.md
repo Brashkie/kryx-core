@@ -98,22 +98,13 @@ See what the pipeline is doing, at low cost. Core counts; the caller interprets.
 
 ---
 
-## 🟡 Phase 4 — GPU primitives
-
 Prepare for hardware acceleration. The largest jump in complexity, kept separate
-on purpose. Core owns the *architecture* of GPU memory, not any one graphics API.
 
 - [x] **`GpuBuffer` + `GpuBackend` trait** — backend-agnostic opaque device
       buffer, RAII-freed; alloc/upload/download/free contract a real backend
       implements. No graphics deps in core (v0.4.0)
 - [x] **`CpuFallbackBackend`** — host-memory implementation, so the abstraction
-      runs and is testable today without any GPU (v0.4.0)
-- [x] **`WgpuBackend` + `best_backend()`** — a real backend over wgpu
-      (Vulkan/Metal/D3D12/WebGPU) behind the `gpu-wgpu` feature, with automatic
       fallback to CPU when no adapter. Call sites unchanged (v0.6.0)
-- [ ] 🔵 Zero-copy CPU↔GPU paths (mapped/shared memory) where the platform allows
-- [ ] 🔵 Synchronization + resource-lifetime model for cross-queue GPU work
-- [ ] 🔵 GPU-resident pipeline stages (process without round-tripping to host)
 
 ---
 

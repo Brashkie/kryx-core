@@ -41,7 +41,7 @@
 //! pool.recycle(buf); // back to the pool for the next acquire
 //! ```
 
-use bytes::BytesMut;
+use super::BytesMut;
 
 /// Bucket boundaries, in bytes. A request is served by the first bucket whose
 /// size is `>=` the request. Powers of two from 4 KiB to 4 MiB.

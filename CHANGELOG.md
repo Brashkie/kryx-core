@@ -7,6 +7,126 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.0.0] — 2026-12-16
+
+**The boundary release.** `@kryxjs/core` advertised zero-copy buffers and
+delivered them in Rust only: every crossing into JavaScript copied the payload
+in and copied it out again. A round trip of a 1 MB frame took 1.674 ms, twelve
+times what it costs to copy the same megabyte in plain JavaScript. This release
+is mostly about closing that gap, and about the dependencies the "foundational"
+package was carrying on behalf of everything above it.
+
+Breaking, and worth reading before upgrading: `Stage::process` is synchronous
+and returns `StageOutput`; `Pipeline::process` and `StreamPipeline::run_to_vec`
+are no longer `async`; `Stage::on_start` takes the stream format; the GPU and
+Zig FFI modules are gone; per-stage latency timing is off unless asked for.
+
+### Fixed
+- **The exported `VERSION` said `0.7.0`** while the package was `1.0.0`. It is
+  generated from nothing and was simply never updated; it now matches.
+- **A frame larger than `MAX_BUFFER_SIZE` killed the Node process.** The
+  bindings used `.expect()` and the release profile set `panic = "abort"`, so
+  what should have been a catchable error aborted the runtime. Both are gone:
+  oversized input now throws a JavaScript exception.
+- **Native memory was invisible to the garbage collector.** Nothing told V8
+  that a wrapper object was holding a megabyte, so it was in no hurry to
+  collect one, and memory grew without bound. Every frame now reports its
+  payload with `adjust_external_memory`. A loop over 4 MB frames that yields to
+  the event loop holds flat at 316 MB where it used to grow until it was
+  killed.
+
+### Added
+- **`MediaBuffer.data()` is now a view, not a copy.** It borrows the frame's own
+  memory and holds a refcounted handle so the bytes outlive the view. Reading a
+  1 MB frame went from **790 us to 1.63 us** — it no longer depends on the size
+  of the frame at all.
+- **`copyInto(dest)`** — one copy into a buffer you already own, no allocation,
+  so a loop can reuse one destination. **`toOwnedBuffer()`** for an independent
+  copy, which is also what to use on a runtime without external buffer support.
+- **`dispose()`**, and `Symbol.dispose` so `using` works. A loop that never
+  yields gives V8 no chance to collect anything: 2000 frames of 4 MB in a tight
+  loop grew to 6 GB and were killed. The same loop calling `dispose()` holds at
+  **53 MB**.
+- **`StreamFormat` on the pipeline and in `StageContext`.** A filter has to know
+  the sample rate — 10 ms of attack is a different number of samples at 44.1 kHz
+  than at 192 kHz. Until now the rate was reachable only from a frame's optional
+  metadata, so stages computed their coefficients blind. Declare it with
+  `PipelineBuilder::audio(rate, channels, format)`, read it in `on_start`, and
+  a frame that carries its own metadata still reports it when nothing was
+  declared.
+- `audioWithFormat` / `videoWithFormat` factories, so a frame crossing from
+  JavaScript can carry its format instead of losing it.
+- `slice`, `cloneHandle` and `refCount` on the JavaScript side — the refcounting
+  that Rust always had, finally visible from the SDK.
+- `Bytes::try_into_vec` / `MediaBuffer::try_reclaim`, for a Rust pipeline that
+  wants its allocations back.
+- `StageMetricsSnapshot::latency_samples` and `latency_measured()`, which
+  distinguish "never timed" from "took no time".
+
+### Changed
+- **Zero third-party dependencies.** The core compiled 35 crates; it now
+  compiles none. Five of the twelve direct ones (`anyhow`, `arc-swap`,
+  `crossbeam-channel`, `smallvec`, `bytemuck`) were declared and used in no
+  line of the crate. The rest were replaced with code in this repository:
+  `bytes` by a `Bytes`/`BytesMut` of our own, `bitflags` by a written-out
+  `FrameFlags`, `thiserror` by hand-written `Display` and `Error` impls,
+  `parking_lot` by `std::sync`, and `async-trait` and `tokio` by the change
+  below. `serde` remains, opt-in and off by default.
+- **Stages are synchronous and return `StageOutput`.** Over eight stages that
+  do nothing, the old shape cost 49.7 ns each; synchronous with a `Vec` costs
+  33.2 ns; synchronous returning `StageOutput` costs **2.7 ns**. Most of it was
+  never the `async` — it was allocating a `Vec` per stage per frame to carry
+  what is almost always one buffer. Decoding and filtering are CPU work and
+  never awaited anything; real I/O in `kc_core::io` is still asynchronous.
+- **`StreamPipeline` runs its stages on threads**, over `std` bounded channels,
+  and `run_to_vec` is an ordinary blocking call.
+- **Per-stage latency timing is off by default.** Two clock reads per stage per
+  frame measured 48 ns, more than the dispatch and the counters together, for a
+  statistic most runs never read. Frame and byte counters are always kept. Turn
+  timing on with `measure_latency(true)`.
+- Together, a frame through 8 stages went from **1077 ns to 356 ns** (3.0x), and
+  a round trip of a 1 MB frame from **1.674 ms to 543 us** (3.1x).
+- Clippy runs with `all = "deny"` and `dead_code` is denied rather than
+  allowed, so the crate no longer hides unused surface. CI did not run clippy
+  or `cargo fmt` at all; it now runs both, plus the boundary benchmark as a
+  smoke test.
+
+- **The test suite's mock of the native addon never ran.** `__tests__/setup.ts`
+  patched `require()` to substitute a pure-JavaScript addon so that tests would
+  not need Rust built, but `src/index.ts` loads the addon through a static
+  `import` that Vite resolves itself, so the patch was never reached — every
+  test has been running against the real binary, and the CI step that builds it
+  is labelled "needed by Vitest". A second, unreferenced copy of the same mock
+  sat in `__tests__/__mocks__/native.ts`. Both are removed; the suite now says
+  that it tests the real addon and fails with an explanation when it is
+  missing.
+
+### Removed
+- **`buffer::gpu` — 500 lines, and its only backend was `CpuFallbackBackend`**,
+  which is the CPU pretending to be a GPU. Kryx is built to run well on a
+  machine with no graphics card, and an abstraction with nothing behind it is
+  not a foundation for one. `GpuBuffer`, `GpuBackend`, `GpuError`,
+  `CpuFallbackBackend`, `best_backend`, `WgpuBackend` and the `gpu-wgpu`
+  feature are gone, with the optional `wgpu` and `pollster` dependencies.
+- **`ffi` — the Rust-to-Zig bridge**, 255 lines whose default path was internal
+  stubs, for Zig modules that were never built. The `link-zig` feature is gone
+  with it.
+- `trace-spans` and the `tracing` dependency. `MetricsSink` already reports what
+  the spans did, without a crate.
+
+### Measured on
+Linux x64, Node 22, release build. Every figure above is reproducible with
+`node bench/boundary.cjs` and `cargo bench -p kc-core`.
+
+### A thing that was tried and removed
+Drawing each frame's allocation from the recycling pool and returning it at
+finalize made the crossing **worse** — 530 us to 586 us at 1 MB, and 1.27 us to
+3.00 us at 1 KB. A frame's memory comes back only when V8 collects its wrapper,
+long after the next frames have asked for theirs, so the pool is empty exactly
+when it is needed. It is not in the release.
+
+---
+
 ## [1.0.0] — 2026-11-19
 
 **Stable release — API freeze.** `kc-core` now follows Semantic Versioning; the

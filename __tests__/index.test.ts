@@ -779,3 +779,61 @@ describe('Native bridge', () => {
     expect(buf.len).toBe(4)
   })
 })
+describe('MediaBuffer — the 2.0 surface', () => {
+  const pcm = Buffer.alloc(64, 7)
+
+  it('carries the audio format when it is given one', () => {
+    const buf = MediaBuffer.audioWithFormat(pcm, 0, 48_000, 2)
+    expect(buf.sampleRate).toBe(48_000)
+    expect(buf.channels).toBe(2)
+    // A frame built without a format reports none rather than guessing one.
+    expect(MediaBuffer.audio(pcm, 0).sampleRate).toBeNull()
+  })
+
+  it('carries the video format when it is given one', () => {
+    const buf = MediaBuffer.videoWithFormat(pcm, 0, 1920, 1080)
+    expect(buf.width).toBe(1920)
+    expect(buf.height).toBe(1080)
+    expect(MediaBuffer.video(pcm, 0).width).toBeNull()
+  })
+
+  it('hands out a view, and a copy only when asked', () => {
+    const buf = MediaBuffer.video(pcm, 0)
+    const view = buf.data()
+    const owned = buf.toOwnedBuffer()
+    expect(view.length).toBe(64)
+    expect(owned.equals(view)).toBe(true)
+    // The owned copy is independent; the view is not a second allocation.
+    expect(owned).not.toBe(view)
+  })
+
+  it('copies into a destination the caller owns', () => {
+    const buf = MediaBuffer.video(pcm, 0)
+    const dest = Buffer.alloc(128)
+    expect(buf.copyInto(dest)).toBe(64)
+    expect(dest.subarray(0, 64).equals(pcm)).toBe(true)
+    // ...and refuses a destination that cannot hold the frame.
+    expect(() => buf.copyInto(Buffer.alloc(8))).toThrow(/needs 64/)
+  })
+
+  it('slices without copying and rejects a bad range', () => {
+    const buf = MediaBuffer.video(pcm, 0)
+    expect(buf.slice(0, 16).len).toBe(16)
+    expect(() => buf.slice(0, 65)).toThrow()
+    expect(() => buf.slice(10, 4)).toThrow()
+  })
+
+  it('disposes, and reads empty afterwards', () => {
+    const buf = MediaBuffer.video(pcm, 0)
+    expect(buf.isDisposed).toBe(false)
+    buf.dispose()
+    expect(buf.isDisposed).toBe(true)
+    expect(buf.len).toBe(0)
+    // Disposing twice is harmless.
+    expect(() => buf.dispose()).not.toThrow()
+  })
+
+  it('reports the version the package actually is', () => {
+    expect(VERSION).toBe('2.0.0')
+  })
+})

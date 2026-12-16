@@ -11,14 +11,12 @@ description = "Node.js native addon for @kryxjs/core via napi-rs"
 [lib]
 crate-type = ["cdylib"]
 
+# The addon needs N-API and nothing else. `tokio`, `thiserror`, `serde` and
+# `serde_json` were declared here and used in no line of this crate.
 [dependencies]
 kc-core = { workspace = true }
 napi = { workspace = true }
 napi-derive = { workspace = true }
-tokio = { workspace = true }
-thiserror = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
 
 [build-dependencies]
 napi-build = "2.1"

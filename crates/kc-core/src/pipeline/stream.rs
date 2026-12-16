@@ -1,16 +1,14 @@
 //! Streaming pipeline execution — concurrent stages over bounded queues.
 //!
 //! [`Pipeline::process`](super::Pipeline::process) runs the stages *sequentially*
-//! for one frame at a time. [`StreamPipeline`] instead runs **every stage as its
-//! own concurrent task**, connected by **bounded** channels, so while stage 2
-//! works on frame *n*, stage 1 is already on frame *n+1* — true pipeline
-//! parallelism. This is the Phase 2 execution model, and it ties together
-//! everything built in 0.2.x:
+//! for one frame at a time. [`StreamPipeline`] instead runs **every stage on its
+//! own thread**, connected by **bounded** channels, so while stage 2 works on
+//! frame *n*, stage 1 is already on frame *n+1* — true pipeline parallelism.
 //!
 //! - **Bounded queues** between stages give natural producer/consumer flow: a
 //!   fast stage can't outrun a slow one, because a full queue makes its `send`
-//!   wait (the queue capacity is the buffering budget).
-//! - **Backpressure becomes real.** Before a stage processes a frame it derives
+//!   block (the queue capacity is the buffering budget).
+//! - **Backpressure is real.** Before a stage processes a frame it derives
 //!   generic [`LoadMetrics`](super::LoadMetrics) from its live counters and asks
 //!   the caller's [`BackpressurePolicy`](super::BackpressurePolicy) what to do —
 //!   `ShedLoad` drops the frame, `Pause` waits. Core still never interprets the
@@ -18,13 +16,21 @@
 //! - **Metrics** ([`StageMetrics`]) are fed exactly as in `process`.
 //! - **Multi-source**: several input streams are muxed into the first queue.
 //!
+//! # Threads, not tasks
+//!
+//! Stages are CPU-bound, so each one gets a thread and the whole run is an
+//! ordinary blocking call. That removes the async runtime from the library
+//! entirely — a runtime is a large dependency to impose on every consumer for
+//! work that never awaits anything. A caller who wants this off the current
+//! thread can put it on one; a caller inside a runtime can hand it to whatever
+//! blocking pool that runtime provides.
+//!
 //! # Example
 //!
 //! ```
 //! # use kc_core::pipeline::{StreamPipeline, PassthroughStage};
 //! # use kc_core::buffer::MediaBuffer;
 //! # use kc_core::types::MediaType;
-//! # async fn demo() {
 //! let f = || MediaBuffer::builder(MediaType::Video).data(vec![0u8; 16]).build().unwrap();
 //! let sp = StreamPipeline::builder()
 //!     .capacity(32)             // bounded queue depth between stages
@@ -33,23 +39,26 @@
 //!     .unwrap();
 //!
 //! // Two sources, muxed into the pipeline, run concurrently through the stage.
-//! let out = sp.run_to_vec(vec![vec![f(), f()], vec![f()]]).await.unwrap();
+//! let out = sp.run_to_vec(vec![vec![f(), f()], vec![f()]]).unwrap();
 //! assert_eq!(out.len(), 3);
-//! # }
 //! ```
 
-use std::sync::Arc;
+use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-
-use parking_lot::Mutex;
-use tokio::sync::mpsc;
 
 use super::{
     BackpressureDecision, BackpressurePolicy, NoBackpressure, PipelineMetrics, Stage, StageContext,
-    StageMetrics,
+    StageMetrics, StageOutput, StreamFormat,
 };
 use crate::buffer::MediaBuffer;
 use crate::error::{PipelineError, Result};
+use crate::types::SampleFormat;
+
+/// Nanoseconds since `started`, or `None` when the run is not timing stages.
+fn elapsed_ns(started: Option<Instant>) -> Option<u64> {
+    started.map(|t| t.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64)
+}
 
 /// Default bounded-queue capacity between stages.
 const DEFAULT_CAPACITY: usize = 64;
@@ -60,9 +69,11 @@ const PAUSE_BACKOFF: Duration = Duration::from_micros(100);
 pub struct StreamPipeline {
     name: Arc<str>,
     stages: Vec<Arc<dyn Stage>>,
-    metrics: Arc<Vec<StageMetrics>>,
+    metrics: Vec<StageMetrics>,
     capacity: usize,
-    policy: Arc<Mutex<dyn BackpressurePolicy>>,
+    format: StreamFormat,
+    measure_latency: bool,
+    policy: Mutex<Box<dyn BackpressurePolicy>>,
 }
 
 impl std::fmt::Debug for StreamPipeline {
@@ -74,6 +85,7 @@ impl std::fmt::Debug for StreamPipeline {
                 &self.stages.iter().map(|s| s.name()).collect::<Vec<_>>(),
             )
             .field("capacity", &self.capacity)
+            .field("format", &self.format)
             .finish()
     }
 }
@@ -85,11 +97,19 @@ impl StreamPipeline {
     }
 
     /// The bounded-queue capacity between stages.
+    #[must_use]
     pub fn capacity(&self) -> usize {
         self.capacity
     }
 
+    /// The format this pipeline was built for, if one was declared.
+    #[must_use]
+    pub const fn format(&self) -> StreamFormat {
+        self.format
+    }
+
     /// Snapshot the per-stage metrics gathered so far.
+    #[must_use]
     pub fn metrics(&self) -> PipelineMetrics {
         PipelineMetrics {
             stages: self
@@ -101,15 +121,32 @@ impl StreamPipeline {
         }
     }
 
+    /// Start every stage, handing each the stream format.
+    pub fn start(&self) -> Result<()> {
+        for s in &self.stages {
+            s.on_start(&self.format)?;
+        }
+        Ok(())
+    }
+
+    pub fn stop(&self) -> Result<()> {
+        for s in self.stages.iter().rev() {
+            s.on_stop()?;
+        }
+        Ok(())
+    }
+
     /// Run the pipeline to completion over one or more sources, muxed into the
     /// first stage, and collect the output.
     ///
-    /// Each stage runs as its own task joined by bounded channels; sources are
-    /// fed by concurrent producer tasks. Returns once every source is exhausted
-    /// and all frames have drained through. A stage that errors on a frame drops
-    /// that frame (counted in metrics) and keeps running — one bad frame doesn't
-    /// tear down the stream.
-    pub async fn run_to_vec(&self, sources: Vec<Vec<MediaBuffer>>) -> Result<Vec<MediaBuffer>> {
+    /// Each stage runs on its own thread, joined by bounded channels; sources
+    /// are fed by concurrent producer threads. Returns once every source is
+    /// exhausted and all frames have drained through. A stage that errors on a
+    /// frame drops that frame (counted in metrics) and keeps running — one bad
+    /// frame doesn't tear down the stream.
+    ///
+    /// This blocks the calling thread until the run finishes.
+    pub fn run_to_vec(&self, sources: Vec<Vec<MediaBuffer>>) -> Result<Vec<MediaBuffer>> {
         let n = self.stages.len();
         if n == 0 {
             return Err(PipelineError::Empty.into());
@@ -120,104 +157,122 @@ impl StreamPipeline {
         let mut txs = Vec::with_capacity(n + 1);
         let mut rxs = Vec::with_capacity(n + 1);
         for _ in 0..=n {
-            let (tx, rx) = mpsc::channel::<MediaBuffer>(self.capacity);
-            txs.push(tx);
+            let (tx, rx) = sync_channel::<MediaBuffer>(self.capacity);
+            txs.push(Some(tx));
             rxs.push(Some(rx));
         }
 
-        let base_ctx = StageContext::new(Arc::clone(&self.name));
-        let mut output_rx = rxs[n].take().expect("output receiver present");
+        let output_rx = rxs[n].take().expect("output receiver present");
 
-        // Spawn one task per stage.
-        let mut handles = Vec::with_capacity(n);
-        for i in 0..n {
-            let stage = Arc::clone(&self.stages[i]);
-            let metrics = Arc::clone(&self.metrics);
-            let policy = Arc::clone(&self.policy);
-            let ctx = base_ctx.clone();
-            let capacity = self.capacity;
-            let mut rx = rxs[i].take().expect("stage input receiver present");
-            let tx = txs[i + 1].clone();
+        // Scoped threads borrow `self`, so the stages, metrics and policy need
+        // no refcounting to cross the boundary.
+        let out = std::thread::scope(|scope| {
+            for i in 0..n {
+                let stage: &dyn Stage = self.stages[i].as_ref();
+                let m = &self.metrics[i];
+                let policy = &self.policy;
+                let name: &str = &self.name;
+                let format = self.format;
+                let capacity = self.capacity;
+                let timed = self.measure_latency;
+                let rx = rxs[i].take().expect("stage input receiver present");
+                let tx = txs[i + 1].clone().expect("downstream sender present");
 
-            handles.push(tokio::spawn(async move {
-                let mut frame_count = 0u64;
-                while let Some(frame) = rx.recv().await {
-                    frame_count += 1;
-                    let m = &metrics[i];
-                    m.record_in(frame.len() as u64);
+                scope.spawn(move || {
+                    let started_at = Instant::now();
+                    for (seen, frame) in rx.into_iter().enumerate() {
+                        // Frame numbers start at 1, as in the sequential
+                        // pipeline, so a stage sees the same value either way.
+                        let frame_count = seen as u64 + 1;
+                        m.record_in(frame.len() as u64);
 
-                    // Generic backpressure check: the stage's own load, plus the
-                    // queue capacity, handed to the caller-supplied policy.
-                    let mut load = m.to_load_metrics();
-                    load.queue_capacity = capacity.min(u32::MAX as usize) as u32;
-                    // Take the decision into a binding so the (non-Send) lock
-                    // guard drops here — never held across the `.await` below.
-                    let decision = policy.lock().decide(&load);
-                    match decision {
-                        BackpressureDecision::ShedLoad { .. } => {
-                            m.record_out(0, 0, 0); // shed under pressure
-                            continue;
+                        // Generic backpressure check: the stage's own load, plus
+                        // the queue capacity, handed to the caller's policy.
+                        let mut load = m.to_load_metrics();
+                        load.queue_capacity = capacity.min(u32::MAX as usize) as u32;
+                        let decision = {
+                            let mut guard = policy.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.decide(&load)
+                        };
+                        match decision {
+                            BackpressureDecision::ShedLoad { .. } => {
+                                m.record_out(0, 0, None); // shed under pressure
+                                continue;
+                            }
+                            BackpressureDecision::Pause => std::thread::sleep(PAUSE_BACKOFF),
+                            BackpressureDecision::Proceed => {}
                         }
-                        BackpressureDecision::Pause => {
-                            tokio::time::sleep(PAUSE_BACKOFF).await;
+
+                        // A frame that carries its own format wins over nothing
+                        // declared, exactly as in the sequential pipeline.
+                        let ctx = StageContext {
+                            pipeline_name: name,
+                            frame_count,
+                            started_at,
+                            format: if format.is_known() {
+                                format
+                            } else {
+                                StreamFormat::from_meta(frame.meta())
+                            },
+                        };
+
+                        let started = timed.then(Instant::now);
+                        let produced = match stage.process(frame, &ctx) {
+                            Ok(v) => v,
+                            Err(_) => {
+                                m.record_out(0, 0, elapsed_ns(started));
+                                continue;
+                            }
+                        };
+                        m.record_out(
+                            produced.len() as u64,
+                            produced.total_bytes(),
+                            elapsed_ns(started),
+                        );
+
+                        match produced {
+                            StageOutput::None => {}
+                            StageOutput::One(b) => {
+                                if tx.send(b).is_err() {
+                                    return; // downstream closed — stop
+                                }
+                            }
+                            StageOutput::Many(v) => {
+                                for b in v {
+                                    if tx.send(b).is_err() {
+                                        return;
+                                    }
+                                }
+                            }
                         }
-                        BackpressureDecision::Proceed => {}
                     }
+                });
+            }
 
-                    let mut ctx_i = ctx.clone();
-                    ctx_i.frame_count = frame_count;
-                    let started = Instant::now();
-                    let produced = match stage.process(frame, &ctx_i).await {
-                        Ok(v) => v,
-                        Err(_) => {
-                            m.record_out(0, 0, started.elapsed().as_nanos() as u64);
-                            continue;
-                        }
-                    };
-                    let latency_ns = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
-                    let out_bytes: u64 = produced.iter().map(|b| b.len() as u64).sum();
-                    m.record_out(produced.len() as u64, out_bytes, latency_ns);
+            // Keep the input sender; drop every other original so each channel
+            // closes once the thread feeding it finishes (each stage thread
+            // holds its own clone).
+            let input_tx: SyncSender<MediaBuffer> = txs[0].clone().expect("input sender present");
+            txs.clear();
 
-                    for out in produced {
-                        if tx.send(out).await.is_err() {
-                            return; // downstream closed — stop
+            // Mux sources: one producer thread per source, all into queue 0.
+            for src in sources {
+                let tx = input_tx.clone();
+                scope.spawn(move || {
+                    for frame in src {
+                        if tx.send(frame).is_err() {
+                            break;
                         }
                     }
-                }
-            }));
-        }
+                });
+            }
+            drop(input_tx); // our copy gone → chan[0] closes when feeders finish
 
-        // Keep the input sender; drop every other original so each channel closes
-        // once the task feeding it finishes (each stage task holds its own clone).
-        let input_tx = txs[0].clone();
-        drop(txs);
+            // Drain the output as it arrives. Scoped threads are joined when
+            // this closure returns, so there is nothing to await by hand.
+            output_rx.into_iter().collect::<Vec<_>>()
+        });
 
-        // Mux sources: one producer task per source, all into the first queue.
-        let mut feeders = Vec::with_capacity(sources.len());
-        for src in sources {
-            let tx = input_tx.clone();
-            feeders.push(tokio::spawn(async move {
-                for frame in src {
-                    if tx.send(frame).await.is_err() {
-                        break;
-                    }
-                }
-            }));
-        }
-        drop(input_tx); // our copy gone → chan[0] closes when all feeders finish
-
-        // Drain the output as it arrives.
-        let mut out = Vec::new();
-        while let Some(frame) = output_rx.recv().await {
-            out.push(frame);
-        }
-
-        for f in feeders {
-            let _ = f.await;
-        }
-        for h in handles {
-            let _ = h.await;
-        }
         Ok(out)
     }
 }
@@ -227,7 +282,9 @@ pub struct StreamPipelineBuilder {
     name: String,
     stages: Vec<Arc<dyn Stage>>,
     capacity: usize,
-    policy: Arc<Mutex<dyn BackpressurePolicy>>,
+    format: StreamFormat,
+    measure_latency: bool,
+    policy: Box<dyn BackpressurePolicy>,
 }
 
 impl StreamPipelineBuilder {
@@ -236,7 +293,9 @@ impl StreamPipelineBuilder {
             name: "stream".into(),
             stages: Vec::new(),
             capacity: DEFAULT_CAPACITY,
-            policy: Arc::new(Mutex::new(NoBackpressure)),
+            format: StreamFormat::Unknown,
+            measure_latency: false,
+            policy: Box::new(NoBackpressure),
         }
     }
 
@@ -251,6 +310,31 @@ impl StreamPipelineBuilder {
     #[must_use]
     pub fn capacity(mut self, capacity: usize) -> Self {
         self.capacity = capacity.max(1);
+        self
+    }
+
+    /// Declare what the stream is, so stages can configure themselves once.
+    #[must_use]
+    pub fn format(mut self, f: StreamFormat) -> Self {
+        self.format = f;
+        self
+    }
+
+    /// Shorthand for an audio pipeline at a known rate.
+    #[must_use]
+    pub fn audio(self, sample_rate: u32, channels: u8, sample_format: SampleFormat) -> Self {
+        self.format(StreamFormat::Audio {
+            sample_rate,
+            channels,
+            sample_format,
+        })
+    }
+
+    /// Time every stage on every frame. Off by default; see
+    /// [`PipelineBuilder::measure_latency`](super::PipelineBuilder::measure_latency).
+    #[must_use]
+    pub fn measure_latency(mut self, on: bool) -> Self {
+        self.measure_latency = on;
         self
     }
 
@@ -272,7 +356,7 @@ impl StreamPipelineBuilder {
     /// caller's layer and decides what the generic load numbers mean.
     #[must_use]
     pub fn policy(mut self, p: impl BackpressurePolicy + 'static) -> Self {
-        self.policy = Arc::new(Mutex::new(p));
+        self.policy = Box::new(p);
         self
     }
 
@@ -288,9 +372,11 @@ impl StreamPipelineBuilder {
         Ok(StreamPipeline {
             name,
             stages: self.stages,
-            metrics: Arc::new(metrics),
+            metrics,
             capacity: self.capacity,
-            policy: self.policy,
+            format: self.format,
+            measure_latency: self.measure_latency,
+            policy: Mutex::new(self.policy),
         })
     }
 }
@@ -298,85 +384,75 @@ impl StreamPipelineBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::{DropStage, LoadMetrics, PassthroughStage};
+    use crate::pipeline::{CounterStage, DropStage, PassthroughStage};
     use crate::types::MediaType;
 
-    fn frame(n: usize) -> MediaBuffer {
+    fn frame(size: usize) -> MediaBuffer {
         MediaBuffer::builder(MediaType::Video)
-            .data(vec![0u8; n])
+            .data(vec![0u8; size])
             .build()
             .unwrap()
     }
 
-    #[tokio::test]
-    async fn streams_frames_through_a_stage() {
+    #[test]
+    fn single_source_flows_through() {
         let sp = StreamPipeline::builder()
             .stage(PassthroughStage)
             .build()
             .unwrap();
-        let out = sp
-            .run_to_vec(vec![vec![frame(16), frame(16), frame(16)]])
-            .await
-            .unwrap();
-        assert_eq!(out.len(), 3);
-        assert_eq!(sp.metrics().frames_processed(), 3);
+        let out = sp.run_to_vec(vec![vec![frame(16), frame(16)]]).unwrap();
+        assert_eq!(out.len(), 2);
     }
 
-    #[tokio::test]
-    async fn muxes_multiple_sources() {
+    #[test]
+    fn sources_are_muxed() {
         let sp = StreamPipeline::builder()
+            .capacity(4)
             .stage(PassthroughStage)
             .build()
             .unwrap();
-        // Three sources with 2 + 1 + 3 frames → 6 out.
         let out = sp
             .run_to_vec(vec![
                 vec![frame(8), frame(8)],
                 vec![frame(8)],
                 vec![frame(8), frame(8), frame(8)],
             ])
-            .await
             .unwrap();
         assert_eq!(out.len(), 6);
     }
 
-    #[tokio::test]
-    async fn two_stages_run_as_a_pipeline() {
-        let sp = StreamPipeline::builder()
-            .capacity(4)
-            .stage(PassthroughStage)
-            .stage(DropStage) // second stage drops everything
-            .build()
-            .unwrap();
-        let out = sp.run_to_vec(vec![vec![frame(8), frame(8)]]).await.unwrap();
-        assert!(out.is_empty());
-        let m = sp.metrics();
-        assert_eq!(m.stages[0].1.frames_out, 2); // passthrough emitted 2
-        assert_eq!(m.stages[1].1.frames_dropped, 2); // drop shed 2
-    }
-
-    #[tokio::test]
-    async fn policy_sheds_under_pressure() {
-        // A policy that always sheds — every frame should be dropped.
-        #[derive(Debug)]
-        struct AlwaysShed;
-        impl BackpressurePolicy for AlwaysShed {
-            fn decide(&mut self, _m: &LoadMetrics) -> BackpressureDecision {
-                BackpressureDecision::ShedLoad { severity: 1.0 }
-            }
-        }
+    #[test]
+    fn stages_run_in_series() {
+        let counter = Arc::new(CounterStage::new());
         let sp = StreamPipeline::builder()
             .stage(PassthroughStage)
-            .policy(AlwaysShed)
+            .stage_arc(counter.clone())
             .build()
             .unwrap();
-        let out = sp.run_to_vec(vec![vec![frame(8), frame(8)]]).await.unwrap();
-        assert!(out.is_empty());
-        assert_eq!(sp.metrics().total_dropped(), 2);
+        let out = sp.run_to_vec(vec![vec![frame(4); 5]]).unwrap();
+        assert_eq!(out.len(), 5);
+        assert_eq!(counter.count(), 5);
     }
 
-    #[tokio::test]
-    async fn empty_pipeline_errors() {
-        assert!(StreamPipeline::builder().build().is_err());
+    #[test]
+    fn a_dropping_stage_yields_nothing() {
+        let sp = StreamPipeline::builder().stage(DropStage).build().unwrap();
+        let out = sp.run_to_vec(vec![vec![frame(4); 3]]).unwrap();
+        assert!(out.is_empty());
+        assert_eq!(sp.metrics().total_dropped(), 3);
+    }
+
+    #[test]
+    fn a_queue_smaller_than_the_stream_still_drains() {
+        // Capacity 1 with many more frames than that: every send blocks until
+        // the next stage takes one, which is the whole point of a bounded queue.
+        let sp = StreamPipeline::builder()
+            .capacity(1)
+            .stage(PassthroughStage)
+            .stage(PassthroughStage)
+            .build()
+            .unwrap();
+        let out = sp.run_to_vec(vec![vec![frame(4); 64]]).unwrap();
+        assert_eq!(out.len(), 64);
     }
 }

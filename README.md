@@ -4,7 +4,7 @@
 
 **The foundational layer of the [Kryx](https://kryx.dev) multimedia ecosystem**
 
-Zero-copy media buffers · Async pipelines · A/V sync · Rust + napi-rs
+Zero-copy media buffers · Pipelines · A/V sync · Rust + napi-rs · Zero dependencies
 
 [![CI](https://github.com/Brashkie/kryx-core/actions/workflows/ci.yml/badge.svg)](https://github.com/Brashkie/kryx-core/actions)
 [![npm version](https://img.shields.io/npm/v/@kryxjs/core?color=cb3837&logo=npm)](https://npmjs.com/package/@kryxjs/core)
@@ -25,7 +25,7 @@ Zero-copy media buffers · Async pipelines · A/V sync · Rust + napi-rs
 
 `@kryxjs/core` is the foundational layer of [Kryx](https://kryx.dev) — a modern multimedia ecosystem for Node.js. Think `libavutil`, but built around composable modules, native async, and Rust's memory safety.
 
-It does **not** include codecs, containers, or streaming protocols. Those live in dedicated `@kryxjs/*` packages. This package gives you the primitives every multimedia tool needs: buffers, pipelines, timestamps, error types, and the FFI bridge to Zig.
+It does **not** include codecs, containers, or streaming protocols. Those live in dedicated `@kryxjs/*` packages. This package gives you the primitives every multimedia tool needs: buffers, pipelines, timestamps and error types.
 
 ```bash
 npm install @kryxjs/core
@@ -51,11 +51,12 @@ console.log(out.pts, out.mediaType, out.codecId)
 
 | | |
 |---|---|
-| 🎯 **Zero-copy buffers** | Frames are refcounted `Bytes` — clones are free, slicing doesn't allocate |
-| ⚡ **Native performance** | Hot paths in Rust; codecs and SIMD in Zig (downstream packages) |
-| 🔌 **Async-first** | Built on `tokio` + ES2022 — backpressure, AbortSignal, async iterables |
+| 🎯 **Zero-copy buffers** | Refcounted frames: clones are free, slicing doesn't allocate, and `data()` is a view in JavaScript too — reading a 1 MB frame costs 1.63 µs regardless of its size |
+| ⚡ **Native performance** | Hot paths in Rust, measured rather than assumed. A frame through 8 stages: 356 ns |
+| 🔌 **Backpressure** | Bounded queues between stages, with the policy left to the caller |
 | 🧩 **Composable** | Stages snap together. No monolith. Each package does one thing |
 | 🔒 **Type-safe** | TypeScript 6.0 strict mode + auto-generated `.d.ts` from napi-rs |
+| 📦 **Nothing underneath** | A default build of `kc-core` compiles no third-party code at all |
 | 📦 **Dual-package** | First-class ESM and CJS — pick whatever your project uses |
 | 🌐 **Cross-platform** | Windows, macOS, Linux — x64 and arm64, glibc and musl |
 | 🧪 **Tested** | 16 Rust tests + 85+ TS tests + dual-package smoke. ≥95% coverage |
@@ -75,22 +76,15 @@ console.log(out.pts, out.mediaType, out.codecId)
         ┌──────────────────────────┼──────────────────────────┐
         ▼                          ▼                          ▼
 ┌────────────────┐  ┌──────────────────────┐  ┌─────────────────────┐
-│ media-video    │  │ media-audio          │  │ media-subtitles     │
-│ media-codecs   │  │ media-ai             │  │ media-stream        │
-│ media-gpu      │  │ media-containers     │  │ media-cli           │
+│ kryx-wav       │  │ kryx-dsp             │  │ kryx-ogg            │
+│ kryx-flac      │  │ kryx-codecs          │  │ kryx-cli            │
 └────────┬───────┘  └──────────┬───────────┘  └──────────┬──────────┘
          │                     │                          │
          └─────────────────────┼──────────────────────────┘
                                ▼
                     ┌──────────────────────┐
-                    │  @kryxjs/core │   ← you are here
-                    │   (Rust + napi-rs)    │
-                    └──────────┬───────────┘
-                               │
-                               ▼
-                    ┌──────────────────────┐
-                    │   Zig low-level       │
-                    │   (codecs, SIMD, GPU) │
+                    │     @kryxjs/core     │   ← you are here
+                    │   (Rust + napi-rs)   │
                     └──────────────────────┘
 ```
 
@@ -307,7 +301,7 @@ frame.len          // bytes
 frame.isEmpty      // false
 frame.isKeyframe   // false
 frame.isEos        // false
-frame.data()       // Buffer — zero-copy view
+frame.data()       // Buffer — a view over the frame's memory, not a copy
 ```
 
 **Cloning is free** — only refcount bumps. No `memcpy`.
@@ -365,7 +359,7 @@ All errors derive from `MediaError` and carry a discriminant `kind`:
 | `'buffer'` | `BufferError` | Invalid buffer state, OOB access |
 | `'pipeline'` | `PipelineError` | Stage failures, invalid composition |
 | `'io'` | `IoError` | Source/sink errors |
-| `'ffi'` | `FfiError` | Native addon / Zig bridge errors |
+| `'ffi'` | `FfiError` | Native addon errors |
 | `'sync'` | `SyncError` | A/V sync drift exceeded threshold |
 | `'unsupported'` | — | Format/codec not implemented |
 | `'invalid_timestamp'` | — | PTS validation failed |
@@ -406,7 +400,7 @@ How does this compare to existing tools?
 | **Install size** | ~3 MB (per platform) | ~70 MB | ~60 MB | ~70 MB |
 | **Scope** | 📦 Primitives only | 🎬 Full transcoding | 🎬 Full pipeline | 🎬 Full transcoding |
 
-**`@kryxjs/core` is not a replacement for FFmpeg today** — it's the foundation Kryx is building toward an equivalent set of capabilities, modularly, in Rust+Zig.
+**`@kryxjs/core` is not a replacement for FFmpeg today** — it's the foundation Kryx is building toward an equivalent set of capabilities, modularly, in Rust.
 
 ---
 
@@ -518,7 +512,7 @@ kryx-core/
 │   │       ├── pipeline/   Pipeline + Stage trait
 │   │       ├── sync/       MasterClock + StreamClock
 │   │       ├── io/         MediaSource + MediaSink
-│   │       ├── ffi/        Zig bridge (feature-gated)
+
 │   │       ├── types/      Shared types
 │   │       └── utils/
 │   │
@@ -579,10 +573,10 @@ full plan with per-item version annotations.
 |-------|-------|--------|
 | **1 — Buffer foundation** | Zero-copy buffers + `BufferPool` (recycling, pre-warm, RAII, benchmarks) | ✅ Complete |
 | **2 — Pipeline & execution** | Stages, `WorkerPool`, `StreamPipeline` (bounded queues, backpressure, multi-source) | ✅ Complete |
-| **3 — Observability** | Metrics, jitter, `MetricsSink` exporter, tracing spans | ✅ Complete |
-| **4 — GPU primitives** | `GpuBuffer` + `GpuBackend` + CPU fallback + `WgpuBackend` (feature `gpu-wgpu`) | 🟡 Partial |
+| **3 — Observability** | Metrics, jitter, `MetricsSink` exporter | ✅ Complete |
+| **4 — The boundary** | Views instead of copies, external memory reported to V8, explicit disposal | ✅ Complete (2.0) |
 | **5 — Real-time & streaming** | `JitterBuffer`, `BitrateEstimator`, `RealtimePolicy` (RTP types next) | 🟡 Partial |
-| **6 — Stability** | `StageRegistry` plugin system (API freeze + 1.0 next) | 🟡 Partial |
+| **6 — Stability** | `StageRegistry` plugin system | 🟡 Partial |
 
 ---
 
@@ -597,11 +591,13 @@ You only need Rust if you're contributing or building from source.
 </details>
 
 <details>
-<summary><b>Why two languages (Rust + Zig)?</b></summary>
+<summary><b>Why no dependencies?</b></summary>
 
-Rust handles orchestration: pipelines, async, networking, plugins, ABI to Node. Zig handles the hottest paths: codec internals, SIMD, GPU shaders. Each language wins at its layer.
+A default build of `kc-core` compiles no third-party code. It used to pull in 35 crates, five of which were declared and never used in a single line.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full reasoning.
+The reason is not purity. This is the package every other `@kryxjs/*` package sits on, so anything it depends on, they all depend on, and every one of those is someone else's release schedule, someone else's bugs and someone else's idea of what the hot path costs. What was removed was replaced with code in this repository, with tests that check the property that matters rather than the intention — that cloning doesn't copy, that slicing doesn't allocate, that freezing keeps the same address.
+
+`serde` is the one exception, and it is opt-in and off by default.
 </details>
 
 <details>
@@ -612,7 +608,7 @@ FFmpeg is a brilliant, mature, complete C codebase from 2000. `@kryxjs/core` is 
 - Composable npm modules instead of one monolith
 - Native `async`/`await` (no callbacks, no threads to manage)
 - Memory safety by default
-- Real-time, AI, and GPU as first-class citizens in later packages
+- Real-time and AI as first-class citizens in later packages
 
 This single package does not replace FFmpeg — it's the toolkit Kryx packages use to build something equivalent, gradually.
 </details>

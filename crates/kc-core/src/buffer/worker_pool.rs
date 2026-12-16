@@ -35,7 +35,7 @@
 
 use std::cell::RefCell;
 
-use bytes::BytesMut;
+use super::BytesMut;
 
 use super::pool::{BufferPool, PoolStats};
 

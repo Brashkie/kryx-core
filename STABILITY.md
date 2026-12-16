@@ -1,19 +1,24 @@
 # API Stability — `@kryxjs/core` (kc-core)
 
-From **1.0.0**, `kc-core` follows [Semantic Versioning](https://semver.org).
-This document states what is covered by that guarantee and what is not, so you
-can depend on `1.x` with confidence.
+`kc-core` follows [Semantic Versioning](https://semver.org). This document
+states what is covered by that guarantee and what is not, so you can depend on
+`2.x` with confidence.
+
+**2.0.0 broke the 1.x surface deliberately.** `Stage::process` is synchronous
+and returns `StageOutput`, `Pipeline::process` and `StreamPipeline::run_to_vec`
+are no longer `async`, `Stage::on_start` takes the stream format, and the
+dependency. The CHANGELOG lists each change and the measurement behind it.
 
 ## What SemVer covers (the stable surface)
 
 Everything re-exported from the crate root (`kc_core::*`) is public API and will
-not break within `1.x`:
+not break within `2.x`:
 
 - **Buffers** — `MediaBuffer`, `MediaBufferMut`, `MediaBufferBuilder`,
-  `BufferPool`, `SharedPool`, `WorkerPool`, `PoolGuard`, `PoolStats`,
-  `shared_pool`, `acquire_guard`, and the GPU surface (`GpuBuffer`,
-  `GpuBackend`, `CpuFallbackBackend`, `best_backend`, `GpuError`, `WgpuBackend`).
-- **Pipeline** — `Stage`, `StageContext`, `Pipeline`(+`Builder`),
+  `Bytes`, `BytesMut`, `FrameFlags`, `BufferPool`, `SharedPool`, `WorkerPool`,
+  `PoolGuard`, `PoolStats`.
+- **Pipeline** — `Stage`, `StageContext`, `StageOutput`, `StreamFormat`,
+  `Pipeline`(+`Builder`),
   `StreamPipeline`(+`Builder`), `StageRegistry`, `StageConfig`, `ConfigValue`.
 - **Backpressure & metrics** — `LoadMetrics`, `BackpressurePolicy`,
   `BackpressureDecision`, `NoBackpressure`, `StageMetrics`,
@@ -23,7 +28,7 @@ not break within `1.x`:
 - **Types & errors** — `MediaType`, `Timestamp`, and the `error` enums
   (`MediaError`, `Result`, …).
 
-For these, within `1.x` we will not: remove or rename public items, change a
+For these, within `2.x` we will not: remove or rename public items, change a
 function signature incompatibly, or remove an enum variant / struct field.
 
 ## What is NOT covered
@@ -31,7 +36,6 @@ function signature incompatibly, or remove an enum variant / struct field.
 - **Anything `pub(crate)` or private** — internal implementation detail, free to
   change at any time (e.g. the `StageMetrics` recording methods, which only the
   pipeline calls).
-- **Items behind a cargo feature** (e.g. `gpu-wgpu`, `trace-spans`) — the
   feature's surface may evolve faster; breaking changes there are documented but
   not held to the same bar.
 - **Exact numeric behaviour** of metrics, timing, jitter and backpressure
@@ -40,7 +44,7 @@ function signature incompatibly, or remove an enum variant / struct field.
 
 ## `#[non_exhaustive]` types
 
-These may gain variants/fields in a minor `1.x` release, so match them with a
+These may gain variants/fields in a minor `2.x` release, so match them with a
 `_ => …` arm and construct them through their constructors/builders:
 
 - Errors: `MediaError`, `BufferError`, `PipelineError`, `SyncError`, `GpuError`.
@@ -59,4 +63,4 @@ called out in the changelog.
 ## Deprecation policy
 
 A public item is first marked `#[deprecated]` with a pointer to its replacement,
-kept for the rest of the `1.x` series, and only removed in `2.0`.
+kept for the rest of the `2.x` series, and only removed in `3.0`.

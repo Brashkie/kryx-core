@@ -5,7 +5,6 @@
 
 pub mod buffer;
 pub mod error;
-pub mod ffi;
 pub mod io;
 pub mod pipeline;
 pub mod realtime;
@@ -13,11 +12,9 @@ pub mod sync;
 pub mod types;
 pub mod utils;
 
-#[cfg(feature = "gpu-wgpu")]
-pub use buffer::WgpuBackend;
 pub use buffer::{
-    acquire_guard, best_backend, shared_pool, BufferPool, CpuFallbackBackend, GpuBackend,
-    GpuBuffer, GpuError, MediaBuffer, PoolGuard, PoolStats, SharedPool, WorkerPool,
+    acquire_guard, shared_pool, BufferPool, Bytes, BytesMut, MediaBuffer, PoolGuard, PoolStats,
+    SharedPool, WorkerPool,
 };
 pub use error::{MediaError, Result};
 pub use pipeline::{
@@ -44,8 +41,8 @@ mod smoke_tests {
         assert!(!VERSION.is_empty());
     }
 
-    #[tokio::test]
-    async fn end_to_end_pipeline_flow() {
+    #[test]
+    fn end_to_end_pipeline_flow() {
         let buf = MediaBuffer::builder(MediaType::Video)
             .codec(CodecId::H264)
             .pts(Timestamp::new(90_000))
@@ -61,8 +58,8 @@ mod smoke_tests {
             .build()
             .expect("pipeline build");
 
-        let out = pipeline.process(buf).await.expect("process");
+        let out = pipeline.process(buf).expect("process");
         assert_eq!(out.len(), 1);
-        assert!(out[0].is_keyframe());
+        assert!(out.into_one().expect("one frame out").is_keyframe());
     }
 }

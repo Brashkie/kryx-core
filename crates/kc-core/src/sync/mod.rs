@@ -2,7 +2,7 @@
 
 use crate::error::{Result, SyncError};
 use crate::types::{Timebase, Timestamp};
-use parking_lot::Mutex;
+use std::sync::Mutex;
 use std::sync::{
     atomic::{AtomicI64, Ordering},
     Arc,
@@ -38,7 +38,11 @@ impl MasterClock {
     }
     pub fn init(&self, pts: Timestamp) {
         self.current_pts.store(pts.pts(), Ordering::Release);
-        *self.wall_ref.lock() = Some((Instant::now(), pts.pts()));
+        // A panic elsewhere poisoned the lock at worst; the clock reference is
+        // overwritten wholesale here, so there is no torn state to protect and
+        // refusing to re-anchor would be worse than proceeding.
+        let mut guard = self.wall_ref.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((Instant::now(), pts.pts()));
     }
     pub fn update(&self, pts: Timestamp) {
         if pts.is_valid() {

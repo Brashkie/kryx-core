@@ -8,65 +8,29 @@ license.workspace = true
 repository.workspace = true
 description = "Core logic for @kryxjs/core — buffers, pipelines, sync, I/O"
 
+# A default build of this crate compiles no third-party code. The only
+# dependency left is `serde`, and it is opt-in: nothing links it unless the
+# `serde` feature is asked for.
 [dependencies]
-# Async
-tokio = { workspace = true }
-async-trait = { workspace = true }
-
-# Errors
-thiserror = { workspace = true }
-anyhow = { workspace = true }
-
-# Memory / buffers
-bytes = { workspace = true }
-bytemuck = { workspace = true }
-bitflags = { workspace = true }
-parking_lot = { workspace = true }
-arc-swap = { workspace = true }
-crossbeam-channel = { workspace = true }
-smallvec = { workspace = true }
-
-# Logging
-tracing = { workspace = true }
-
-# Serde (optional)
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
-
-# Real GPU backend (optional, behind the `gpu-wgpu` feature).
-# Pinned to a known API; bump on your machine if your wgpu is newer.
-wgpu = { version = "0.20", optional = true }
-pollster = { version = "0.3", optional = true }
 
 [features]
 default = []
 serde = ["dep:serde", "dep:serde_json"]
-# Emit a `tracing` span around every stage execution (Phase 3 observability).
-# Off by default: zero cost when not enabled; turn on for debugging/profiling.
-trace-spans = []
-# Real GPU backend over wgpu (Vulkan/Metal/D3D12). Off by default: the crate
-# builds and tests on the CPU fallback without it. Enable on a machine with a
-# GPU: `cargo build --features gpu-wgpu`.
-gpu-wgpu = ["dep:wgpu", "dep:pollster"]
-# Link against real Zig modules. Without this feature, internal stubs are used,
-# so the crate is always usable for development and testing.
-link-zig = []
 
 [lints.rust]
-unsafe_op_in_unsafe_fn = "warn"
-unused_must_use = "warn"
-# Silence harmless dead_code from API surface that's exposed for downstream crates
-# but not yet used internally (sync helpers, FFI helpers, builder fields).
-dead_code = "allow"
+unused_must_use = "deny"
+dead_code = "deny"
 
 [lints.clippy]
-all = "warn"
-pedantic = "allow"
+all = "deny"
+# `pedantic` is not enabled: it fires 171 times on this crate, almost all of it
+# `must_use_candidate` and `cast_precision_loss` on code where neither matters.
+# A warning that is always on is a warning nobody reads.
 module_name_repetitions = "allow"
 
 [dev-dependencies]
-tokio = { workspace = true }
-tracing-subscriber = { workspace = true }
 criterion = { workspace = true }
 
 [[bench]]
@@ -79,4 +43,8 @@ harness = false
 
 [[bench]]
 name = "threading"
+harness = false
+
+[[bench]]
+name = "pipeline"
 harness = false
