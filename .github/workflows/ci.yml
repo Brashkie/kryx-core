@@ -41,8 +41,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      # The pinned toolchain from rust-toolchain.toml, not whatever stable is
+      # today. `@stable` overrides the pin, which made the gate a moving
+      # target: new lints land in clippy and the build breaks with nobody
+      # having touched the code, and a contributor's green local run says
+      # nothing about CI. Newer lints are still worth seeing — the job below
+      # reports them without blocking.
+      - name: Install Rust (pinned)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.90.0"
+          components: rustfmt, clippy
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -58,6 +67,28 @@ jobs:
 
       - name: Benchmarks compile
         run: cargo check --workspace --exclude kc-node --benches
+
+  clippy-next:
+    name: Clippy on current stable (advisory)
+    runs-on: ubuntu-latest
+    # Never blocks a merge. It exists so a lint added after the pin shows up
+    # as a note to act on, instead of as a red build one random morning.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (current stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: |
+          rustup run stable cargo clippy \
+            --workspace --exclude kc-node --all-targets -- -D warnings
 
   # ═══════════════════════════════════════════════════════════════════════════
   # TypeScript / Node tests

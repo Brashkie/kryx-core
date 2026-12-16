@@ -36,9 +36,35 @@ mod smoke_tests {
     use crate::pipeline::{PassthroughStage, Pipeline};
     use crate::types::{CodecId, MediaType, Timebase, Timestamp};
 
+    /// The three places this project writes its version must agree.
+    ///
+    /// This replaces an `assert!(!VERSION.is_empty())`, which the compiler can
+    /// prove true and which therefore tested nothing. What actually went wrong
+    /// here was drift: 1.0.0 shipped with the TypeScript layer exporting
+    /// `0.7.0`, because `scripts/sync-versions.js` updated the manifests and
+    /// not `src/index.ts`. The script covers it now, and this fails the build
+    /// if anyone edits one place by hand.
     #[test]
-    fn version_constant_set() {
-        assert!(!VERSION.is_empty());
+    fn version_is_the_same_everywhere() {
+        const PACKAGE_JSON: &str = include_str!("../../../package.json");
+        const INDEX_TS: &str = include_str!("../../../src/index.ts");
+
+        // The first `"version":` in package.json is the package's own; the
+        // ones under optionalDependencies come later and are values, not keys.
+        let npm = PACKAGE_JSON
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(r#""version":"#))
+            .map(|v| v.trim().trim_matches(|c| c == '"' || c == ',').trim())
+            .expect("package.json declares a version");
+
+        let ts = INDEX_TS
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("export const VERSION = "))
+            .map(|v| v.trim().trim_matches('\''))
+            .expect("src/index.ts exports a VERSION constant");
+
+        assert_eq!(VERSION, npm, "Cargo version and package.json disagree");
+        assert_eq!(VERSION, ts, "Cargo version and src/index.ts disagree");
     }
 
     #[test]

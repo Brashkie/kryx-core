@@ -5,6 +5,11 @@
  *  - root Cargo.toml [workspace.package] version
  *  - all optionalDependencies entries in root package.json
  *  - crates/kc-node/package.json (if it exists)
+ *  - the VERSION constant exported from src/index.ts
+ *
+ * That last one was missing until 2.0.0, which is why 1.0.0 shipped telling
+ * every consumer it was 0.7.0. `version_is_the_same_everywhere` in
+ * crates/kc-core/src/lib.rs fails the build if they drift again.
  *
  * Run automatically by `npm version <bump>` via the "version" lifecycle script.
  * Can also be invoked manually after editing package.json.
@@ -69,6 +74,31 @@ if (existsSync(KCNODE_PKG_PATH)) {
   console.log(`  ✓ crates/kc-node/package.json — version → ${VERSION}`)
 } else {
   // Not an error — kc-node may not have its own package.json
+}
+
+// ─── 4. Sync the VERSION constant in src/index.ts ───────────────────────────
+
+const INDEX_TS_PATH = join(ROOT, 'src', 'index.ts')
+if (existsSync(INDEX_TS_PATH)) {
+  const before = readFileSync(INDEX_TS_PATH, 'utf8')
+  const after = before.replace(
+    /^export const VERSION = '[^']*'$/m,
+    `export const VERSION = '${VERSION}'`,
+  )
+  if (after !== before) {
+    writeFileSync(INDEX_TS_PATH, after)
+    console.log(`  ✓ src/index.ts — VERSION → ${VERSION}`)
+  } else if (after.includes(`export const VERSION = '${VERSION}'`)) {
+    console.log(`  ✓ src/index.ts — already ${VERSION}`)
+  } else {
+    // Louder than a warning: a silent miss here is the exact bug this step
+    // was added for.
+    console.error('  ✗ src/index.ts — no `export const VERSION` line found')
+    process.exitCode = 1
+  }
+} else {
+  console.error(`  ✗ src/index.ts not found at ${INDEX_TS_PATH}`)
+  process.exitCode = 1
 }
 
 console.log('done.')

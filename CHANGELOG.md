@@ -101,6 +101,21 @@ Zig FFI modules are gone; per-stage latency timing is off unless asked for.
   that it tests the real addon and fails with an explanation when it is
   missing.
 
+- **`version_constant_set` could not fail.** It asserted that a compile-time
+  constant was non-empty, which the compiler proves, so it tested nothing —
+  caught by a newer clippy than the one the project pins. Replaced with
+  `version_is_the_same_everywhere`, which checks the Cargo version against
+  `package.json` and against `src/index.ts`, the drift that actually shipped.
+  `scripts/sync-versions.js` never touched `src/index.ts`; it does now.
+- **CI's lint gate ignored the pinned toolchain.** The job installed
+  `dtolnay/rust-toolchain@stable`, which overrides `rust-toolchain.toml`, so
+  the gate moved whenever clippy added a lint and a contributor's green local
+  run meant nothing. It now runs on the pinned 1.90.0, with a separate
+  advisory job on current stable that reports new lints without blocking.
+- **`rust-version` claimed 1.80** while the code used `Waker::noop()`, which
+  needs 1.85, and nothing ever built on 1.80 to notice. It now states 1.90,
+  the version actually compiled and gated.
+
 ### Removed
 - **`buffer::gpu` — 500 lines, and its only backend was `CpuFallbackBackend`**,
   which is the CPU pretending to be a GPU. Kryx is built to run well on a
